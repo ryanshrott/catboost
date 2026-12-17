@@ -424,6 +424,21 @@ engine and 0.542 for the Metal general engine. The gap to CPU stayed with
 against 0.266). Metal follows CUDA here; when a model depends on such
 interactions, compare with CPU training.
 
+### Closing most of the accuracy gap to CPU training with parameters
+
+`task_type="GPU"` (CUDA and Metal) defaults differ from CPU defaults in ways that
+cost accuracy on wide numeric data with heavy tails: `border_count=128` against
+254, `bootstrap_type="Bayesian"` against MVS. On a 131k-row real-estate price
+model (200 features, depth 11, RMSE on log price, 34,880-row temporal holdout,
+3 seeds) Metal gave 3.25% MAPE (8.5% on the top 1% of prices) with the GPU
+defaults, 3.15% / 6.4% with `border_count=254`, 3.11% with MVS added and 3.06% /
+6.1% with `score_function="L2"` as well; CPU training with 254 borders scored
+3.07-3.10% and with L2 3.05%. CPU training with `border_count=128` scored
+3.17-3.18% / 8.3%, so the border count, not the Metal kernels, accounts for the
+gap. Rounding gradients to 2^8 instead of 2^17 integer quanta changed nothing.
+Set `border_count=254` (at most 255 for text/embedding features) when the
+numeric features have long tails; it costs a few percent of training time.
+
 ## Measured speed
 
 Seconds per boosting iteration (marginal, from a short and a long run) on an

@@ -420,7 +420,8 @@ namespace {
             // Text and embedding features enter as estimated numeric columns. Offline
             // estimators (bag of words, ...) are static; online ones (naive Bayes,
             // BM25, ...) depend on the permutation and are prepared below.
-            AllTextFeatures = CreateTextFeatures(layout);
+            // OriginalFeaturesLayout: the quantized layout also holds the tokenized text features.
+            AllTextFeatures = CreateTextFeatures(*Data.Learn->OriginalFeaturesLayout);
             AllEmbeddingFeatures = CreateEmbeddingFeatures(layout);
             const bool hasEstimators = Data.FeatureEstimators && !Data.FeatureEstimators->Empty();
             if (hasEstimators) {
