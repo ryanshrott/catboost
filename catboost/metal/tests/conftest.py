@@ -16,7 +16,7 @@ import os
 import pytest
 
 
-FAST_ENGINE_MODULES = {"test_native_fast_engine"}
+FAST_ENGINE_MODULES = {"test_native_fast_engine", "test_native_memory"}
 
 
 @pytest.fixture(autouse=True)

@@ -1,3 +1,4 @@
 numpy>=1.26
 catboost>=1.2.8
 pytest>=8
+z3-solver>=4.12

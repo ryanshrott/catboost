@@ -63,7 +63,9 @@ TMetalEstimatedFeatures PrepareMetalEstimatedFeatures(const TTrainingDataProvide
     const auto& learn = *trainingData.Learn;
     const auto& objects = *learn.ObjectsData;
     const auto& layout = *objects.GetQuantizedFeaturesInfo()->GetFeaturesLayout();
-    result.AllTextFeatures = CreateTextFeatures(layout);
+    // The quantized layout lists the tokenized (auto-generated) text features too;
+    // like the CPU trainer, take the user-visible text features from the original layout.
+    result.AllTextFeatures = CreateTextFeatures(*learn.OriginalFeaturesLayout);
     result.AllEmbeddingFeatures = CreateEmbeddingFeatures(layout);
     result.Estimators = trainingData.FeatureEstimators;
     result.LearnObjects = learn.ObjectsData;

@@ -1,6 +1,7 @@
 // Native adapter for the CUDA algorithms translated to Metal. Pool preparation,
 // quantization and final model construction remain in CatBoost's shared code.
 #include "estimated_features_apply.h"
+#include "autorelease_pool.h"
 #include "fast_train.h"
 #include "progress.h"
 #include "fixed_splits.h"
@@ -32,6 +33,8 @@
 #include <catboost/metal/native/metal_multiclass.h>
 
 #include <catboost/libs/eval_result/eval_result.h>
+#include <library/cpp/malloc/api/malloc.h>
+#include <util/generic/scope.h>
 #include <catboost/libs/overfitting_detector/error_tracker.h>
 #include <catboost/libs/data/objects.h>
 #include <util/system/env.h>
@@ -760,6 +763,10 @@ namespace {
             const TVector<TEvalResult*>& evalResultPtrs,
             TMetricsAndTimeLeftHistory* metricsAndTimeHistory,
             THolder<TLearnProgress>* dstLearnProgress) const override {
+            // Give the memory of this training back when it ends, also when it throws: first
+            // the Metal objects, then what the allocator keeps for later.
+            Y_DEFER { NMalloc::ClearCaches(); };
+            const NMetal::TAutoreleasePool pool;
             TrainModelImpl(internalOptions, catboostOptions, outputOptions, objectiveDescriptor,
                 evalMetricDescriptor, std::move(trainingData), std::move(precomputedCtrs), labelConverter,
                 trainingCallbacks, customCallbacks, initModel, std::move(initLearnProgress),
@@ -2050,6 +2057,7 @@ namespace {
                             TTrainingDataProviders trainingData,
                             const TLabelConverter& labelConverter,
                             NPar::ILocalExecutor* executor) const override {
+            const NMetal::TAutoreleasePool pool;
             CB_ENSURE(trainingData.Test.size() == 1 && trainingData.Test.front()->GetObjectCount(),
                 "Metal model-based evaluation requires exactly one nonempty eval set");
             CB_ENSURE(outputOptions.AllowWriteFiles(), "Metal model-based evaluation requires allow_writing_files=true");

@@ -395,11 +395,25 @@ int _mi_prim_commit(void* start, size_t size, bool* is_zero) {
     err = errno;
     unix_mprotect_hint(err);
   }
+  #if defined(__APPLE__) && defined(MADV_FREE_REUSE)
+  // undo a MADV_FREE_REUSABLE of `_mi_prim_decommit`, so the memory counts as ours again
+  // (this is only accounting: it fails harmlessly for memory that was never decommitted)
+  else { unix_madvise(start, size, MADV_FREE_REUSE); }
+  #endif
   return err;
 }
 
 int _mi_prim_decommit(void* start, size_t size, bool* needs_recommit) {
   int err = 0;
+  #if defined(__APPLE__) && defined(MADV_FREE_REUSABLE) && !MI_DEBUG && !MI_SECURE
+  // macOS ignores MADV_DONTNEED in its accounting: the memory would stay charged to the
+  // process for good. MADV_FREE_REUSABLE gives it back at once, if we announce its reuse
+  // with MADV_FREE_REUSE, hence the recommit.
+  if (unix_madvise(start, size, MADV_FREE_REUSABLE) == 0) {
+    *needs_recommit = true;
+    return 0;
+  }
+  #endif
   // decommit: use MADV_DONTNEED as it decreases rss immediately (unlike MADV_FREE)
   err = unix_madvise(start, size, MADV_DONTNEED);
   #if !MI_DEBUG && !MI_SECURE

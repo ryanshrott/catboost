@@ -250,12 +250,26 @@ general engine before training starts.
 
 The GPU builds histograms from row-major packed feature words (4 or 8 bits per
 feature) in shared buffers, reduces them, derives siblings by subtraction and
-scores every candidate. The host CPU computes derivatives with CatBoost's own
-calcers, ordered CTR statistics for tree-CTR combinations, bootstrap weights,
-stable partitions, leaf values and metrics. Models are exported through the
+scores every candidate. Jobs of 1,024 rows or more count 4-bit features two at
+a time, in one table of 256 cells per packed byte, and read each feature's sums
+off its rows or columns: half the atomic additions for the same integers.
+
+The host CPU computes derivatives with CatBoost's own calcers, ordered CTR
+statistics for tree-CTR combinations, bootstrap weights, stable partitions, leaf
+values and metrics. Models are exported through the
 same converter as CUDA training, so they apply, save and load like any other
 CatBoost model. Split noise (`random_strength`) follows CUDA: one draw per
-feature per level, with the Cosine score.
+feature per level, with the Cosine score, from CUDA's own generator. There the
+draws of features scored together (features that do not depend on the
+permutation, those that do, and the CTRs extending one combination, each split
+by bin width) are strongly correlated, so a given `random_strength` disturbs
+the choice between them much less than independent draws would.
+
+With more than one permutation, symmetric trees follow CUDA's scheme: the last
+permutation never chooses a split, and supplies the leaf values of the model
+and the reported metrics. Every permutation keeps its own approximations.
+`l2_leaf_reg` is used as given, like on CUDA; the CPU trainer multiplies it by
+the average object weight.
 
 Covered: RMSE, Logloss, CrossEntropy, MAE, Quantile, MAPE, LogCosh, Huber,
 Expectile, Lq, Poisson, Tweedie and other one-dimensional per-object losses;
@@ -314,8 +328,10 @@ range of the CTR values (exact range for simple CTRs, sampled range for
 combinations) rather than over 0..1; `model_size_reg` weights CTR scores by
 the size of the table they would add, with CUDA's doc-parallel rules when
 there are no combinations and its feature-parallel rules otherwise; and
-`counter_calc_method="Full"` counts evaluation rows during training. One known
-difference: FeatureFreq counts rows and ignores object weights.
+`counter_calc_method="Full"` counts evaluation rows during training.
+FeatureFreq counts rows and ignores object weights, as on CUDA. One known
+difference: CTR values of categories with many rows are rounded to 12 bits
+while a tree is grown, which can move a few rows next to a border.
 
 Not covered, and therefore trained by the general engine: Ordered boosting,
 Depthwise and Region trees, multiclass and multi-target objectives, ranking
@@ -325,9 +341,15 @@ penalties, initial models, snapshots, and CTR combinations with
 `data_partition="DocParallel"`.
 
 With deterministic options (`bootstrap_type="No"`, `random_strength=0`, equal
-`border_count`) numeric training reproduces CPU and CUDA metric curves. With
+`border_count`) numeric training reproduces CUDA metric curves, and CPU ones
+when object weights average one. With
 categorical features the permutations and CTR quantization differ, so quality
 is statistically equivalent rather than identical.
+
+The engine's integer arithmetic, indexing and buffer use are covered by
+machine-checked proofs (`proofs/prove_fast_engine.py`);
+[docs/fast_engine_proofs.md](docs/fast_engine_proofs.md) lists what is proved
+and what is not.
 
 Environment variables:
 
@@ -336,6 +358,8 @@ Environment variables:
 | `CATBOOST_METAL_ENGINE=legacy` | Always use the general engine. |
 | `CATBOOST_METAL_FAST_PROFILE=1` | Print a per-phase profile, or the reason the fast engine was not used, to stderr. |
 | `CATBOOST_METAL_FAST_GPU_PROFILE=1` | Also split GPU time into full histograms, child histograms and scoring (slower). |
+| `CATBOOST_METAL_FAST_CONCURRENT=0` | Run the GPU work of the feature blocks one block after another instead of overlapping it (same model, slower). |
+| `CATBOOST_METAL_FAST_VERIFY_LEAVES=1` | Derive the leaves of every tree a second way and stop on a mismatch (testing, slower). |
 | `CATBOOST_METAL_FAST_MAX_SLOTS=N` | Cap histogram slots (testing the tiled deep levels). |
 | `CATBOOST_METAL_FAST_BLOCK_WORDS=N` | Packed words per tree-CTR block (default 4). |
 | `CATBOOST_METAL_FAST_MAX_BLOCK_BYTES=N` | Cap the bytes of one feature block buffer (testing blocks split across buffers). |
@@ -423,6 +447,21 @@ engine and 0.542 for the Metal general engine. The gap to CPU stayed with
 `model_size_reg=0`, `random_strength=0`, no bootstrap, and 150 trees (0.155
 against 0.266). Metal follows CUDA here; when a model depends on such
 interactions, compare with CPU training.
+
+### Closing most of the accuracy gap to CPU training with parameters
+
+`task_type="GPU"` (CUDA and Metal) defaults differ from CPU defaults in ways that
+cost accuracy on wide numeric data with heavy tails: `border_count=128` against
+254, `bootstrap_type="Bayesian"` against MVS. On a 131k-row real-estate price
+model (200 features, depth 11, RMSE on log price, 34,880-row temporal holdout,
+3 seeds) Metal gave 3.25% MAPE (8.5% on the top 1% of prices) with the GPU
+defaults, 3.15% / 6.4% with `border_count=254`, 3.11% with MVS added and 3.06% /
+6.1% with `score_function="L2"` as well; CPU training with 254 borders scored
+3.07-3.10% and with L2 3.05%. CPU training with `border_count=128` scored
+3.17-3.18% / 8.3%, so the border count, not the Metal kernels, accounts for the
+gap. Rounding gradients to 2^8 instead of 2^17 integer quanta changed nothing.
+Set `border_count=254` (at most 255 for text/embedding features) when the
+numeric features have long tails; it costs a few percent of training time.
 
 ## Measured speed
 

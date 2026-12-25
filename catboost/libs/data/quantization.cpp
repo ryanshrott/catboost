@@ -1994,8 +1994,16 @@ namespace NCB {
         TConstArrayRef<THolder<TStringTextValuesHolder>> textFeatures,
         const TFeaturesLayout& featuresLayout,
         const NCatboostOptions::TRuntimeTextOptions& textOptions,
-        TTextDigitizers* textDigitizers
+        TTextDigitizers* textDigitizers,
+        NPar::ILocalExecutor* localExecutor
     ) {
+        struct TTask {
+            ui32 TextFeatureIdx;
+            ui32 TokenizedFeatureIdx;
+            ITypedArraySubsetPtr<TString> TextFeature;
+            TDigitizer Digitizer;
+        };
+        TVector<TTask> tasks;
         for (ui32 tokenizedFeatureIdx: xrange(textOptions.TokenizedFeatureCount())) {
             const auto& featureDescription = textOptions.GetTokenizedFeatureDescription(tokenizedFeatureIdx);
             const ui32 textFeatureIdx = featureDescription.TextFeatureId;
@@ -2012,13 +2020,30 @@ namespace NCB {
 
             const auto& tokenizerOptions = textOptions.GetTokenizerOptions(featureDescription.TokenizerId.Get());
             TTokenizerPtr tokenizer = CreateTokenizer(tokenizerOptions.TokenizerOptions.Get());
+            tasks.push_back({textFeatureIdx, tokenizedFeatureIdx, std::move(textFeature), {tokenizer, nullptr}});
+        }
 
-            auto dictionary = CreateDictionary(
-                TIterableTextFeature(textFeature),
-                textOptions.GetDictionaryOptions(featureDescription.DictionaryId.Get()),
-                tokenizer
+        // Building one dictionary is sequential, but the dictionaries are independent.
+        localExecutor->ExecRangeWithThrow(
+            [&] (int taskIdx) {
+                auto& task = tasks[taskIdx];
+                const auto& featureDescription = textOptions.GetTokenizedFeatureDescription(task.TokenizedFeatureIdx);
+                task.Digitizer.Dictionary = CreateDictionary(
+                    TIterableTextFeature(task.TextFeature),
+                    textOptions.GetDictionaryOptions(featureDescription.DictionaryId.Get()),
+                    task.Digitizer.Tokenizer
+                );
+            },
+            0,
+            SafeIntegerCast<int>(tasks.size()),
+            NPar::TLocalExecutor::WAIT_COMPLETE
+        );
+        for (auto& task : tasks) {
+            textDigitizers->AddDigitizer(
+                task.TextFeatureIdx,
+                task.TokenizedFeatureIdx + textFeatures.size(),
+                std::move(task.Digitizer)
             );
-            textDigitizers->AddDigitizer(textFeatureIdx, tokenizedFeatureIdx + textFeatures.size(), {tokenizer, dictionary});
         }
     }
 
@@ -2379,7 +2404,8 @@ namespace NCB {
                         MakeConstArrayRef(rawDataProvider->ObjectsData->Data.TextFeatures),
                         *quantizedFeaturesInfo->GetFeaturesLayout(),
                         quantizedFeaturesInfo->GetTextProcessingOptions(),
-                        quantizedFeaturesInfo->GetTextDigitizersMutable()
+                        quantizedFeaturesInfo->GetTextDigitizersMutable(),
+                        localExecutor
                     );
 
                     ProcessTextFeatures(

@@ -296,6 +296,7 @@ namespace NCB {
             );
         }
 
+    public:
         const TData& GetData() const {
             return Data;
         }

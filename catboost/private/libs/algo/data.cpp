@@ -286,6 +286,14 @@ namespace NCB {
         const TTokenizedTextValuesHolder* textColumn = *dataProvider.GetTextFeature(tokenizedTextFeatureIdx);
 
         if (const auto* denseData = dynamic_cast<const TTokenizedTextArrayValuesHolder*>(textColumn)) {
+            // Share the tokenized texts when they are stored in the order of the objects:
+            // a copy of large texts takes gigabytes.
+            const auto data = denseData->GetData();
+            if (const auto* stored = dynamic_cast<const TTypeCastArraySubset<TText, TText>*>(data.Get())) {
+                if (const auto begin = stored->GetSubsetIndexing()->GetConsecutiveSubsetBegin()) {
+                    return MakeIntrusive<TTextDataSet>(stored->GetData().Slice(*begin, stored->GetSize()), dictionary);
+                }
+            }
             TMaybeOwningArrayHolder<TText> textData = denseData->ExtractValues(localExecutor);
             TMaybeOwningConstArrayHolder<TText> constTextData
                 = TMaybeOwningConstArrayHolder<TText>::CreateOwning(*textData, textData.GetResourceHolder());

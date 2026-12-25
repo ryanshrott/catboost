@@ -8,6 +8,8 @@ as the numerical reference.
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import platform
 
@@ -135,7 +137,10 @@ def test_weights_and_baseline_match_cpu():
     baseline = x[:, 0].astype(np.float64) * 1.5
     for kwargs in (dict(weight=weight), dict(baseline=baseline), dict(weight=weight, baseline=baseline)):
         metal, test = _fit(CatBoostRegressor, "GPU", x, y, **kwargs)
-        cpu, _ = _fit(CatBoostRegressor, "CPU", x, y, **kwargs)
+        # The CPU trainer multiplies l2_leaf_reg by the average weight. The CUDA
+        # trainer, which this engine follows, uses it as given.
+        scale = float(np.mean(kwargs["weight"])) if "weight" in kwargs else 1.0
+        cpu, _ = _fit(CatBoostRegressor, "CPU", x, y, l2_leaf_reg=3 / scale, **kwargs)
         assert _is_fast(metal)
         assert _final(metal) == pytest.approx(_final(cpu), rel=2e-3)
         _check_applied(metal, test)
@@ -715,12 +720,13 @@ def test_equal_scores_go_to_the_first_feature_whatever_its_bit_width(binary_firs
 
 def test_score_noise_is_shared_across_wide_float_slices():
     # Every variation has the same unique perfect partition in each feature.
-    # Extra borders must not shift the random draw of the second feature.
+    # Extra borders must not shift the random draw of the second feature. (Up to 16
+    # values the draw comes from another seed, as on CUDA, so start above that.)
     rows = np.tile(np.arange(1024), 2)
     y = (rows >= 512).astype(float)
     for seed in (0, 1, 5, 8):
         choices = []
-        for bins in (2, 4, 32, 1024):
+        for bins in (32, 256, 1024):
             x = np.c_[rows // (1024 // bins), y]
             model = CatBoostRegressor(task_type="GPU", iterations=1, depth=1, random_seed=seed,
                                       learning_rate=1, l2_leaf_reg=0, bootstrap_type="No",
@@ -730,6 +736,53 @@ def test_score_noise_is_shared_across_wide_float_slices():
             np.testing.assert_allclose(model.predict(x), y, atol=1e-6)
             choices.append(bool(model.get_borders()[1]))
         assert len(set(choices)) == 1
+
+
+def test_score_noise_is_correlated_like_cuda():
+    # One feature is better than 99 equally good ones. Independent draws would let
+    # the luckiest of the others win far more often than CUDA's correlated ones.
+    rng = np.random.default_rng(3)
+    y = rng.normal(size=4096)
+    def feature(share):
+        return (np.where(rng.uniform(size=len(y)) < share, y, rng.normal(size=len(y))) > 0).astype(float) + \
+            np.linspace(0, .4, len(y))[rng.permutation(len(y))]
+    x = np.c_[feature(.9), np.column_stack([feature(.5) for _ in range(99)])]
+    wins = 0
+    for seed in range(60):
+        model = CatBoostRegressor(task_type="GPU", iterations=1, depth=1, random_seed=seed, bootstrap_type="No",
+                                  random_strength=12, score_function="Cosine", boosting_type="Plain",
+                                  allow_writing_files=False, border_count=32, verbose=False).fit(x, y)
+        assert _is_fast(model)
+        wins += bool(model.get_borders()[0])
+    assert wins >= 40
+
+
+def test_leaves_of_every_permutation_are_consistent():
+    # The engine derives each tree's own leaves a second time, the way it derives
+    # those of the held-out permutation, and stops when a row differs.
+    code = """
+import numpy as np
+from catboost import CatBoost
+rng = np.random.default_rng(5); n = 6000
+cats = np.c_[rng.integers(0, 12, n), rng.integers(0, 60, n), rng.integers(0, 900, n)]
+number = rng.normal(size=n)
+y = np.sin(cats[:, 0]) + (cats[:, 1] % 7) * .3 * (number > 0) + rng.normal(size=n) * .2
+x = np.empty((n, 4), object); x[:, 0] = number; x[:, 1:] = cats
+for extra in ({}, {"max_ctr_complexity": 1}, {"one_hot_max_size": 20}, {"has_time": True}, {"permutation_count": 2},
+              {"permutation_count": 3},
+              {"simple_ctr": ["Buckets", "FeatureFreq"], "combinations_ctr": ["Borders", "FeatureFreq"], "ctr_target_border_count": 3}):
+    model = CatBoost(dict(loss_function="RMSE", task_type="GPU", iterations=15, depth=6, boosting_type="Plain",
+                          allow_writing_files=False, verbose=True, **{"max_ctr_complexity": 3, **extra})).fit(x, y, cat_features=[1, 2, 3])
+    if "permutation_count" in extra:
+        assert model.get_all_params()["permutation_count"] == extra["permutation_count"]
+    assert model.get_metadata().get("metal_engine") == "fast"
+    print("DONE")
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                            env={**os.environ, "CATBOOST_METAL_FAST_VERIFY_LEAVES": "1"})
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout.count("DONE") == 7
+    assert "leaves verified" in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("outliers", [False, True], ids=["mixed_weights", "opposing_targets"])
@@ -789,3 +842,82 @@ def test_overlapping_gpu_levels_with_ctr_generation_does_not_change_the_model(mo
     assert max(used, default=0) >= 2, "the case must generate CTR combinations"
     for other in results[1:]:
         np.testing.assert_array_equal(results[0], other)
+
+
+@pytest.mark.parametrize("params", [
+    dict(depth=8, max_ctr_complexity=3),
+    dict(grow_policy="Lossguide", max_leaves=32),
+], ids=["symmetric", "lossguide"])
+def test_overlapping_gpu_blocks_do_not_change_the_model(monkeypatch, params):
+    """Feature blocks may overlap on the GPU; barriers keep the stages in order.
+
+    Small block buffers split the data into many blocks, so a missing barrier has
+    many chances to show.
+    """
+    frame, y, cats = _categorical()
+    train = Pool(frame[:TRAIN], y[:TRAIN], cat_features=cats)
+    test = Pool(frame[TRAIN:], y[TRAIN:], cat_features=cats)
+    monkeypatch.setenv("CATBOOST_METAL_FAST_GREEDY_GPU_WORK", "0")
+    monkeypatch.setenv("CATBOOST_METAL_FAST_BLOCK_WORDS", "1")
+    monkeypatch.setenv("CATBOOST_METAL_FAST_MAX_BLOCK_BYTES", "100000")
+    results = []
+    for concurrent in ("0", "1", "1", "0"):
+        monkeypatch.setenv("CATBOOST_METAL_FAST_CONCURRENT", concurrent)
+        model = CatBoostRegressor(task_type="GPU", boosting_type="Plain", iterations=30, random_seed=5,
+                                  verbose=False, allow_writing_files=False, **params).fit(train)
+        assert _is_fast(model)
+        results.append(np.asarray(model.predict(test)))
+    for other in results[1:]:
+        np.testing.assert_array_equal(results[0], other)
+
+
+@pytest.mark.parametrize("engine", ["fast", "legacy"])
+def test_text_feature_model_keeps_user_feature_layout(tmp_path, monkeypatch, engine):
+    """The tokenized text features must not leak into the model's feature list.
+
+    A Metal model with a text column used to list the auto-generated estimated text
+    features (AutoGenerated:TokenizedTextFeature=...) as extra input features, so
+    predict(DataFrame) failed with "Invalid text_features[1] = N value" both before and
+    after save/load. It must match the CPU model's layout and predictions on a DataFrame.
+    """
+    if engine == "legacy":
+        monkeypatch.setenv("CATBOOST_METAL_ENGINE", "legacy")
+    else:
+        monkeypatch.delenv("CATBOOST_METAL_ENGINE", raising=False)
+    rng = np.random.default_rng(3)
+    rows = 3000
+    words = np.array(["alpha", "beta", "gamma", "delta", "pool", "garage", "view", "renovated"])
+    frame = pd.DataFrame({
+        "txt": [" ".join(rng.choice(words, 5)) for _ in range(rows)],
+        "a": rng.normal(size=rows), "b": rng.normal(size=rows), "c": rng.choice(["x", "y", "z"], rows)})
+    y = frame["a"] * 2 + frame["txt"].str.contains("pool") * 1.0 + rng.normal(size=rows) * .1
+    settings = dict(iterations=20, depth=5, random_seed=1, verbose=False, allow_writing_files=False,
+                    cat_features=["c"], text_features=["txt"])
+    model = CatBoostRegressor(task_type="GPU", **settings).fit(frame, y)
+    cpu = CatBoostRegressor(task_type="CPU", thread_count=2, **settings).fit(frame, y)
+    assert model.feature_names_ == cpu.feature_names_ == ["txt", "a", "b", "c"]
+    assert model.get_text_feature_indices() == cpu.get_text_feature_indices() == [0]
+    expected = np.asarray(model.predict(frame))
+    path = str(tmp_path / "text_model.cbm")
+    model.save_model(path)
+    loaded = CatBoostRegressor().load_model(path)
+    assert loaded.feature_names_ == ["txt", "a", "b", "c"]
+    np.testing.assert_array_equal(np.asarray(loaded.predict(frame)), expected)
+
+
+@pytest.mark.parametrize("rows", [1023, 1024, 1025, 8192, 8193, 20000])
+@pytest.mark.parametrize("features", [1, 7, 16, 17])
+def test_narrow_features_match_cpu_around_the_paired_counting_threshold(rows, features):
+    # Jobs of 1024 rows or more count 4-bit features in pairs, smaller ones one by one:
+    # both, odd feature counts, group edges and several tiles must give the CPU's splits.
+    rng = np.random.default_rng(rows + features)
+    x = rng.integers(0, 16, size=(rows, features)).astype(float)
+    y = sum(np.sin(x[:, f] * (f + 1)) / (f + 1) for f in range(features)) + rng.normal(0, .05, rows)
+    options = dict(iterations=6, depth=4, learning_rate=.3, bootstrap_type="No", random_strength=0,
+                   border_count=15, score_function="Cosine", boosting_type="Plain", boost_from_average=True,
+                   allow_writing_files=False, verbose=False, leaf_estimation_iterations=1)
+    metal = CatBoostRegressor(task_type="GPU", **options).fit(x, y)
+    assert _is_fast(metal)
+    cpu = CatBoostRegressor(task_type="CPU", **options).fit(x, y)
+    assert metal.get_evals_result()["learn"]["RMSE"] == pytest.approx(cpu.get_evals_result()["learn"]["RMSE"], rel=1e-3)
+    assert metal.predict(x) == pytest.approx(cpu.predict(x), abs=1e-2)

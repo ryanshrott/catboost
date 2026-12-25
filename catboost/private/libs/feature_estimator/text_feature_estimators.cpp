@@ -8,6 +8,8 @@
 
 #include <util/generic/set.h>
 
+#include <climits>
+
 
 using namespace NCB;
 
@@ -158,8 +160,7 @@ namespace {
                 const auto& ds = *dataSets[id];
                 const ui64 samplesCount = ds.SamplesCount();
 
-                const ui32 blockSize = sizeof(ui32);
-                const ui32 numFeatureBins = (TopTokensCount + blockSize - 1) / blockSize;
+                const ui32 numFeatureBins = (TopTokensCount + FeaturesPerPack - 1) / FeaturesPerPack;
                 TVector<ui32> features(samplesCount * numFeatureBins);
                 NPar::ParallelFor(
                     executor, 0, samplesCount, [&](ui32 line) {
@@ -173,8 +174,8 @@ namespace {
                 );
                 for (ui32 featureBin: xrange(numFeatureBins)) {
                     TVector<ui32> featureIds = xrange(
-                        featureBin * blockSize,
-                        Min((featureBin + 1) * blockSize, TopTokensCount.Get())
+                        featureBin * FeaturesPerPack,
+                        Min((featureBin + 1) * FeaturesPerPack, TopTokensCount.Get())
                     );
                     visitors[id](
                         featureIds,
@@ -194,13 +195,16 @@ namespace {
             ui32 samplesCount,
             TArrayRef<ui32> features
         ) const {
-            const ui32 binIndex = featureIndex / sizeof(ui32);
-            const ui32 offset = featureIndex % sizeof(ui32);
+            const ui32 binIndex = featureIndex / FeaturesPerPack;
+            const ui32 offset = featureIndex % FeaturesPerPack;
             ui32& featurePack = features[binIndex * samplesCount + docIndex];
-            featurePack |= 1 << offset;
+            featurePack |= ui32(1) << offset;
         }
 
     private:
+        // One bit per token.
+        static constexpr ui32 FeaturesPerPack = sizeof(ui32) * CHAR_BIT;
+
         TVector<TTextDataSetPtr> LearnTexts;
         TVector<TTextDataSetPtr> TestTexts;
         const TDictionaryProxy& Dictionary;
